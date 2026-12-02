@@ -112,8 +112,7 @@ def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
     
-    if DATABASE_URL and PSYCOPG2_AVAILABLE:
-        # PostgreSQL schema
+    if isinstance(conn, PostgreSQLPlaceholderConnection):
         try:
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS clients (
@@ -379,7 +378,7 @@ def get_clients_dataframe(search_query="", category_filter="All", status_filter=
         
     # Apply search query
     if search_query:
-        is_pg = (DATABASE_URL and PSYCOPG2_AVAILABLE)
+        is_pg = isinstance(conn, PostgreSQLPlaceholderConnection)
         like_op = "ILIKE" if is_pg else "LIKE"
         query += f" AND (client_id {like_op} ? OR name {like_op} ? OR phone {like_op} ? OR category {like_op} ?)"
         search_param = f"%{search_query}%"
@@ -587,7 +586,7 @@ def get_conversations(search_query=None, limit=50):
     Optionally filters by name/phone in the database, and limits results for speed.
     """
     conn = get_db_connection()
-    is_pg = (DATABASE_URL and PSYCOPG2_AVAILABLE)
+    is_pg = isinstance(conn, PostgreSQLPlaceholderConnection)
     
     # Build search condition
     search_cond = ""
