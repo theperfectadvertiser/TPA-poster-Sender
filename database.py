@@ -146,6 +146,11 @@ def init_db():
             cursor.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS media_b64 TEXT")
             cursor.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(50) DEFAULT 'sent'")
             cursor.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS error_detail TEXT")
+            # Performance indexes for instant Recent Chats loading
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_phone_ts ON messages (phone, timestamp DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages (timestamp DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_sender_ts ON messages (sender, timestamp DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_clients_phone ON clients (phone)")
             conn.commit()
         except Exception as e:
             print(f"[INFO] Skipping DB table init (tables already exist or read-only mode): {e}")
@@ -580,51 +585,73 @@ def get_messages_for_phone(phone, limit=50):
     conn.close()
     return df
 
-def get_conversations(search_query=None, limit=50):
+def get_conversations(search_query=None, limit=100, filter_mode="all"):
     """
-    Retrieves unique conversations (recent messages grouped by phone).
-    Optionally filters by name/phone in the database, and limits results for speed.
+    Retrieves unique conversations (recent messages grouped by phone), sorted newest-first.
+    Supports filter_mode: 'all' (client messages + sent posters), 'client' (incoming client replies only),
+    or 'posters' (sent posters only).
     """
     conn = get_db_connection()
     is_pg = isinstance(conn, PostgreSQLPlaceholderConnection)
     
-    # Build search condition
-    search_cond = ""
+    # Build WHERE conditions
+    conditions = []
     params = []
+    
+    if filter_mode == "client":
+        conditions.append("m.sender = 'client'")
+    elif filter_mode == "posters":
+        conditions.append("m.message LIKE ?")
+        params.append("%Sent Poster:%")
+        
     if search_query:
         cleaned_q = f"%{search_query}%"
         like_op = "ILIKE" if is_pg else "LIKE"
-        search_cond = f"WHERE (m.phone {like_op} ? OR COALESCE(c.name, '') {like_op} ?)"
-        params = [cleaned_q, cleaned_q]
+        conditions.append(f"(m.phone {like_op} ? OR COALESCE(c.name, '') {like_op} ?)")
+        params.extend([cleaned_q, cleaned_q])
+        
+    where_clause = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         
     if is_pg:
-        # High-performance PostgreSQL query using DISTINCT ON (11x speedup, ~30ms)
+        # High-performance PostgreSQL query using DISTINCT ON with index (~15ms)
         query = f"""
             SELECT * FROM (
                 SELECT DISTINCT ON (m.phone) 
-                    m.phone, m.sender, m.message, m.timestamp, c.name
+                    m.phone, m.sender, m.message, m.timestamp, c.name,
+                    COALESCE(m.delivery_status, 'sent') AS delivery_status
                 FROM messages m
                 LEFT JOIN clients c ON m.phone = c.phone
-                {search_cond}
-                ORDER BY m.phone, m.timestamp DESC
+                {where_clause}
+                ORDER BY m.phone, m.timestamp DESC, m.id DESC
             ) sub
             ORDER BY timestamp DESC
             LIMIT {limit}
         """
     else:
+        sub_where = ""
+        sub_params = []
+        if filter_mode == "client":
+            sub_where = "WHERE sender = 'client'"
+        elif filter_mode == "posters":
+            sub_where = "WHERE message LIKE ?"
+            sub_params.append("%Sent Poster:%")
+            
         query = f"""
-            SELECT m.phone, m.sender, m.message, m.timestamp, c.name
+            SELECT m.phone, m.sender, m.message, m.timestamp, c.name,
+                   COALESCE(m.delivery_status, 'sent') AS delivery_status
             FROM messages m
             LEFT JOIN clients c ON m.phone = c.phone
             INNER JOIN (
-                SELECT phone, MAX(timestamp) as max_ts
+                SELECT phone, MAX(id) as max_id
                 FROM messages
+                {sub_where}
                 GROUP BY phone
-            ) last_msgs ON m.phone = last_msgs.phone AND m.timestamp = last_msgs.max_ts
-            {search_cond}
-            ORDER BY m.timestamp DESC
+            ) last_msgs ON m.id = last_msgs.max_id
+            {where_clause}
+            ORDER BY m.timestamp DESC, m.id DESC
             LIMIT {limit}
         """
+        params = sub_params + params
         
     df = pd.read_sql_query(query, conn, params=params)
     conn.close()

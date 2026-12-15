@@ -10,9 +10,9 @@ import database as db
 import base64
 
 # --- STREAMLIT QUERY CACHING (Removes Supabase Network Latency) ---
-@st.cache_data(ttl=3)
-def cached_get_conversations():
-    return db.get_conversations()
+@st.cache_data(ttl=2)
+def cached_get_conversations(search_query="", limit=100, filter_mode="all"):
+    return db.get_conversations(search_query=search_query or None, limit=limit, filter_mode=filter_mode)
 
 @st.cache_data(ttl=5)
 def cached_get_clients_dataframe(status_filter="Active"):
@@ -1244,7 +1244,7 @@ with tab3:
 
         phone_to_name = {}
 
-        # 1. Left column: conversations list
+        # 1. Left column: Real-time auto-refreshing conversations list
         with col_chat_list:
             st.markdown("#### Recent Conversations")
             
@@ -1255,26 +1255,69 @@ with tab3:
                     st.cache_data.clear()
                     safe_rerun()
             with col_c_info:
-                st.caption("🟢 Instant Sync Active")
+                st.caption("🟢 Live Auto-Sync (3s)")
+
+            # Filter Mode Selector: All (Replies + Sent Posters), Client Replies Only, Sent Posters Only
+            if "crm_chat_filter" not in st.session_state:
+                st.session_state["crm_chat_filter"] = "all"
+            fcol1, fcol2, fcol3 = st.columns(3)
+            with fcol1:
+                if st.button(
+                    "💬 All",
+                    key="flt_all_btn",
+                    type="primary" if st.session_state["crm_chat_filter"] == "all" else "secondary",
+                    use_container_width=True
+                ):
+                    st.session_state["crm_chat_filter"] = "all"
+                    safe_rerun()
+            with fcol2:
+                if st.button(
+                    "🔴 Replies",
+                    key="flt_client_btn",
+                    type="primary" if st.session_state["crm_chat_filter"] == "client" else "secondary",
+                    use_container_width=True
+                ):
+                    st.session_state["crm_chat_filter"] = "client"
+                    safe_rerun()
+            with fcol3:
+                if st.button(
+                    "🖼️ Posters",
+                    key="flt_posters_btn",
+                    type="primary" if st.session_state["crm_chat_filter"] == "posters" else "secondary",
+                    use_container_width=True
+                ):
+                    st.session_state["crm_chat_filter"] = "posters"
+                    safe_rerun()
+            active_filter_mode = st.session_state["crm_chat_filter"]
                     
             # Chat Search filter
             search_chat = st.text_input("🔍 Search Chats", placeholder="Search by name or phone...", label_visibility="collapsed")
             
-            try:
-                if search_chat:
-                    conversations = db.get_conversations(search_query=search_chat, limit=50)
-                else:
-                    conversations = cached_get_conversations()
-                    
-                if conversations.empty:
-                    st.info("No matching conversations found.")
-                else:
+            @st.fragment(run_every=3)
+            def render_recent_chats_realtime(search_q, f_mode):
+                try:
+                    conversations = cached_get_conversations(search_query=search_q, limit=100, filter_mode=f_mode)
+                        
+                    if conversations.empty:
+                        if f_mode == "client":
+                            st.info("No client replies received yet.")
+                        elif f_mode == "posters":
+                            st.info("No sent posters found yet.")
+                        else:
+                            st.info("No matching conversations found.")
+                        return
+
+                    st.caption(f"Showing {len(conversations)} recent chat(s)")
                     options = []
                     phone_map = {}
+                    name_map = {}
+                    cur_selected = st.session_state.get("selected_phone", None)
                     default_index = 0
+
                     for idx, row in conversations.reset_index(drop=True).iterrows():
-                        name = row['name'] if row['name'] else "Unknown Lead"
-                        unread_badge = "🔴 " if row['sender'] == 'client' else ""
+                        name = row['name'] if pd.notna(row['name']) and str(row['name']).strip() else "Unknown Lead"
+                        is_client_msg = (row['sender'] == 'client')
+                        ts_str = format_timestamp_local(row['timestamp'])
                         
                         # Clean the message preview for list layout
                         msg_preview = str(row['message'] or "")
@@ -1287,31 +1330,43 @@ with tab3:
                         elif msg_preview.startswith("📷 Incoming Image:"):
                             msg_preview = "📷 Photo"
                         elif msg_preview.startswith("🖼️ Sent Poster:"):
-                            msg_preview = "🖼️ Poster"
-                        elif len(msg_preview) > 22:
-                            msg_preview = msg_preview[:20] + "..."
-                            
-                        label = f"{unread_badge}👤 {name} ({row['phone']})\n💬 {msg_preview}"
+                            p_file = msg_preview.replace("🖼️ Sent Poster:", "").strip()
+                            msg_preview = f"🖼️ Poster ({p_file[:18]}...)" if len(p_file) > 18 else f"🖼️ Poster ({p_file})"
+                        elif len(msg_preview) > 26:
+                            msg_preview = msg_preview[:24] + "..."
+
+                        badge = "🔴 " if is_client_msg else "📤 "
+                        label = f"{badge}{name} ({row['phone']}) · {ts_str}\n{msg_preview}"
                         options.append(label)
                         phone_map[label] = row['phone']
-                        phone_to_name[row['phone']] = name
+                        name_map[row['phone']] = name
                         
-                        if selected_phone and row['phone'] == selected_phone:
+                        if cur_selected and row['phone'] == cur_selected:
                             default_index = idx
                             
-                    # Ensure index is within bounds
                     if default_index >= len(options):
                         default_index = 0
                         
-                    # Wrap in a scrollable fixed-height container to make list readable and not infinitely long
-                    with st.container(height=380):
-                        selected_label = st.radio("Select Chat", options, index=default_index, label_visibility="collapsed")
+                    with st.container(height=420):
+                        selected_label = st.radio(
+                            "Select Chat",
+                            options,
+                            index=default_index,
+                            key="crm_recent_chat_radio",
+                            label_visibility="collapsed"
+                        )
                         if selected_label:
-                            selected_phone = phone_map[selected_label]
-                            st.session_state["selected_phone"] = selected_phone
+                            picked_phone = phone_map[selected_label]
+                            st.session_state["selected_phone_name"] = name_map.get(picked_phone, "Unknown Lead")
+                            if picked_phone != cur_selected:
+                                st.session_state["selected_phone"] = picked_phone
+                                safe_rerun()
 
-            except Exception as e:
-                st.error(f"Error loading conversations: {e}")
+                except Exception as e:
+                    st.error(f"Error loading conversations: {e}")
+
+            render_recent_chats_realtime(search_chat, active_filter_mode)
+            selected_phone = st.session_state.get("selected_phone", None)
 
         # Helper function decorated with st.fragment to auto-refresh the messages list in real-time
         @st.fragment(run_every=2)
@@ -1411,8 +1466,8 @@ with tab3:
                     safe_rerun()
                 st.markdown('</div>', unsafe_allow_html=True)
 
-                # Get client details directly from cached phone_to_name map
-                client_name = phone_to_name.get(selected_phone)
+                # Get client details directly from session state or database
+                client_name = st.session_state.get("selected_phone_name") or phone_to_name.get(selected_phone)
                 if not client_name or client_name == "Unknown Lead":
                     try:
                         client_info, count = db.get_clients_dataframe(search_query=selected_phone)
